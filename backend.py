@@ -8,11 +8,11 @@ the panel, `--tray` and `--joiner` (the auto-joiner itself).
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import re
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import keyring
@@ -20,6 +20,7 @@ import keyring.errors
 import psutil
 
 import k12_autojoin as core
+from k12_autojoin import blocked, read_json, write_json
 
 FROZEN = getattr(sys, "frozen", False)
 HERE = core.HERE                      # the program's folder
@@ -68,6 +69,18 @@ def spawn(cmd: list[str]) -> None:
     subprocess.Popen(cmd, cwd=HERE, env=child_env(), creationflags=DETACHED | NO_WINDOW, close_fds=True)
 
 
+def _run(*cmd: str) -> subprocess.CompletedProcess:
+    """Run a command without a console window and capture its output."""
+    return subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
+
+
+def _ps(script: str) -> str | None:
+    """Run a PowerShell script; returns its first error line, or None if it worked."""
+    r = _run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
+    err = (r.stderr or "").strip()
+    return (err.splitlines()[0] if err else "unknown error") if r.returncode or err else None
+
+
 def _task_action(args: list[str]) -> tuple[str, str]:
     exe, *rest = args
     return exe, " ".join(f'"{a}"' if " " in a or "\\" in a else a for a in rest)
@@ -102,11 +115,8 @@ def joiner_status() -> dict:
 
 def log_line(level: str, text: str) -> None:
     """Append a line to the auto-joiner's log in its own format."""
-    try:
-        with core.LOG_PATH.open("a", encoding="utf-8") as f:
-            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {level:<7} {text}\n")
-    except OSError:
-        pass
+    with suppress(OSError), core.LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {level:<7} {text}\n")
 
 
 NEED_CREDENTIALS = "Save your K12 username and password first (Settings → K12 account)"
@@ -116,7 +126,7 @@ def start_joiner() -> str:
     if not core.credentials_saved(core.load_config()):
         return NEED_CREDENTIALS  # it wouldn't be able to log in to K12
     if task_state():
-        subprocess.run(["schtasks", "/Run", "/TN", TASK], capture_output=True, creationflags=NO_WINDOW)
+        _run("schtasks", "/Run", "/TN", TASK)
         return "Started through the K12 AutoJoin task"
     spawn(joiner_cmd())
     return "Started"
@@ -133,38 +143,31 @@ def stop_joiner(source: str = "the control panel") -> str:
         return "K12 AutoJoin is not running."
     log_line("WARNING", f"Stop requested from {source} ({len(joiners)} auto-joiner processes)")
     if task_state():
-        subprocess.run(["schtasks", "/End", "/TN", TASK], capture_output=True, creationflags=NO_WINDOW)
-    victims = []
+        _run("schtasks", "/End", "/TN", TASK)
+    victims = list(browsers)
     for p in joiners:
-        try:
-            victims += p.children(recursive=True) + [p]
-        except psutil.Error:
-            victims.append(p)
-    victims += browsers
+        victims.append(p)
+        with suppress(psutil.Error):
+            victims += p.children(recursive=True)
     for p in victims:
-        try:
+        with suppress(psutil.Error):
             p.kill()
-        except psutil.Error:
-            pass
     psutil.wait_procs(victims, timeout=5)
     return "K12 AutoJoin stopped."
 
 
 def run_tool(args: list[str], timeout: int = 900) -> str:
     """Run the auto-joiner once with tool flags; returns the log lines it wrote."""
-    start = core.LOG_PATH.stat().st_size if core.LOG_PATH.exists() else 0
+    tail = LogTail()
     subprocess.run(joiner_cmd(*args), cwd=HERE, env=child_env(), creationflags=NO_WINDOW, timeout=timeout)
-    with core.LOG_PATH.open("rb") as f:
-        f.seek(start)
-        return f.read().decode("utf-8", "replace")
+    return "\n".join(tail.read() or [])
 
 
 # ============================================================================ logon tasks
 
 def task_state(name: str = TASK) -> str | None:
     """State of a logon task (Ready / Running / Disabled), or None if not installed."""
-    r = subprocess.run(["schtasks", "/Query", "/TN", name, "/FO", "CSV", "/NH"],
-                       capture_output=True, text=True, creationflags=NO_WINDOW)
+    r = _run("schtasks", "/Query", "/TN", name, "/FO", "CSV", "/NH")
     if r.returncode != 0 or not r.stdout.strip():
         return None
     return r.stdout.strip().splitlines()[-1].split(",")[-1].strip('" ')
@@ -186,17 +189,13 @@ def install_tasks() -> str:
             "$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; "
             f"Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger $t -Settings $s -Principal $p "
             f"-Description '{desc}' -Force | Out-Null")
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(script)],
-                       capture_output=True, text=True, creationflags=NO_WINDOW)
-    err = (r.stderr or "").strip()
-    return f"Could not install: {err.splitlines()[0]}" if r.returncode or err else \
-        "Installed: the auto-joiner and the tray start when you log on"
+    err = _ps("; ".join(script))
+    return f"Could not install: {err}" if err else "Installed: the auto-joiner and the tray start when you log on"
 
 
 def task_program(name: str = TASK) -> str | None:
     """The program a logon task runs (e.g. ...\\K12AutoJoin.exe or ...\\pythonw.exe), or None."""
-    r = subprocess.run(["schtasks", "/Query", "/TN", name, "/XML"], capture_output=True, text=True,
-                       creationflags=NO_WINDOW)
+    r = _run("schtasks", "/Query", "/TN", name, "/XML")
     m = re.search(r"<Command>(.*?)</Command>", r.stdout or "", re.S)
     return m.group(1).strip().strip('"') if r.returncode == 0 and m else None
 
@@ -222,8 +221,7 @@ def set_autostart(on: bool) -> str:
     """Pause or resume starting with Windows, without removing the tasks."""
     for name in (TASK, TRAY_TASK):
         if task_state(name):
-            subprocess.run(["schtasks", "/Change", "/TN", name, "/ENABLE" if on else "/DISABLE"],
-                           capture_output=True, creationflags=NO_WINDOW)
+            _run("schtasks", "/Change", "/TN", name, "/ENABLE" if on else "/DISABLE")
     return "Starts with Windows again" if on else "Paused: won't start with Windows (until you switch it back on)"
 
 
@@ -297,20 +295,14 @@ def create_shortcut(place: str) -> str:
               f"$s.WorkingDirectory = {_ps_quote(HERE)}; $s.IconLocation = {_ps_quote(icon)}; "
               f"$s.Description = 'Joins K12 Class Connect sessions on time'; $s.Save()")
     path.parent.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-                       capture_output=True, text=True, creationflags=NO_WINDOW)
-    err = (r.stderr or "").strip()
-    if r.returncode or err or not path.exists():
-        return f"Could not create the {SHORTCUT_PLACES[place][0]} shortcut: {(err or 'unknown error').splitlines()[0]}"
-    return f"{SHORTCUT_PLACES[place][0]} shortcut created"
+    err = _ps(script) or (None if path.exists() else "unknown error")
+    name = SHORTCUT_PLACES[place][0]
+    return f"Could not create the {name} shortcut: {err}" if err else f"{name} shortcut created"
 
 
 def remove_shortcut(place: str) -> str:
-    path = shortcut_path(place)
     try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+        shortcut_path(place).unlink(missing_ok=True)
     except OSError as e:
         return f"Could not remove the {SHORTCUT_PLACES[place][0]} shortcut: {e}"
     return f"{SHORTCUT_PLACES[place][0]} shortcut removed"
@@ -321,10 +313,8 @@ def shortcut_target(place: str) -> str | None:
     path = shortcut_path(place)
     if not path.exists():
         return None
-    r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                        f"(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(path)}).TargetPath"],
-                       capture_output=True, text=True, creationflags=NO_WINDOW)
-    return (r.stdout or "").strip() or ""
+    return _run("powershell", "-NoProfile", "-Command",
+                f"(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(path)}).TargetPath").stdout.strip()
 
 
 def shortcut_states() -> dict[str, tuple[bool, bool]]:
@@ -339,7 +329,7 @@ def shortcut_states() -> dict[str, tuple[bool, bool]]:
 
 def remove_tasks() -> str:
     for name in (TASK, TRAY_TASK):
-        subprocess.run(["schtasks", "/Delete", "/TN", name, "/F"], capture_output=True, creationflags=NO_WINDOW)
+        _run("schtasks", "/Delete", "/TN", name, "/F")
     return "Removed: nothing starts with Windows any more"
 
 
@@ -349,12 +339,18 @@ def remove_login() -> None:
     """Forget the K12 login: the password from Windows Credential Manager, the username from config.json."""
     cfg = core.load_config()
     if cfg.get("username"):
-        try:
+        with suppress(keyring.errors.PasswordDeleteError):  # (no password was saved)
             keyring.delete_password(core.KEYRING_SERVICE, cfg["username"])
-        except keyring.errors.PasswordDeleteError:
-            pass  # no password was saved
-    cfg["username"] = ""
-    core.CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    write_json(core.CONFIG_PATH, {**cfg, "username": ""})
+
+
+def save_login(user: str, password: str) -> dict:
+    """Save the K12 login: the password in Windows Credential Manager, the username in config.json."""
+    keyring.set_password(core.KEYRING_SERVICE, user, password)
+    cfg = core.load_config()
+    if cfg.get("username") != user:
+        write_json(core.CONFIG_PATH, cfg := {**cfg, "username": user})
+    return cfg
 
 
 def password_saved(username: str) -> bool:
@@ -366,34 +362,17 @@ def password_saved(username: str) -> bool:
 
 # ============================================================================ Skip / Leave (control.json)
 
-def read_skips() -> set[str]:
-    return core.skipped_today()
-
-
-def _control() -> dict:
-    today = dt.date.today().isoformat()
-    try:
-        data = json.loads(core.CONTROL_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    if data.get("date") != today:
-        data = {"date": today, "skip": []}
-    return data
-
-
 def set_skip(key: str, on: bool) -> None:
-    data = _control()
+    data = core.control()
     skips = set(data.get("skip", []))
     (skips.add if on else skips.discard)(key)
-    data["skip"] = sorted(skips)
-    core.CONTROL_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json(core.CONTROL_PATH, {**data, "skip": sorted(skips)})
 
 
 def request_recording(title: str, nth: int) -> None:
     """Ask the auto-joiner to open this class's recording (it watches control.json)."""
-    data = _control()
-    data["play"] = {"title": title, "nth": nth, "requested": core.now_local().isoformat(timespec="seconds")}
-    core.CONTROL_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json(core.CONTROL_PATH, {**core.control(), "play": {
+        "title": title, "nth": nth, "requested": core.now_local().isoformat(timespec="seconds")}})
 
 
 # ============================================================================ log + schedule
@@ -413,6 +392,29 @@ def until(delta: dt.timedelta) -> str:
         return "less than a minute"
     h, m = divmod(mins, 60)
     return (f"{h} h {m} min" if m else f"{h} h") if h else f"{m} min"
+
+
+class LogTail:
+    """Follows the auto-joiner's log: each read() returns the lines added since the last one."""
+
+    def __init__(self) -> None:
+        self.pos = self.size()
+
+    @staticmethod
+    def size() -> int:
+        return core.LOG_PATH.stat().st_size if core.LOG_PATH.exists() else 0
+
+    def read(self) -> list[str] | None:
+        """The new lines, or None if the log got shorter (Clear log): read it again from the start then."""
+        size = self.size()
+        if size <= self.pos:
+            shrunk, self.pos = size < self.pos, size
+            return None if shrunk else []
+        with core.LOG_PATH.open("rb") as f:
+            f.seek(self.pos)
+            chunk = f.read(size - self.pos).decode("utf-8", "replace")
+        self.pos = size
+        return [ln for ln in chunk.splitlines() if ln.strip()]
 
 
 def read_log(max_bytes: int = 400_000) -> list[str]:
@@ -446,33 +448,25 @@ def clear_log() -> int:
     return len(lines) - len(keep)
 
 
-def read_schedule() -> dict | None:
-    try:
-        return json.loads(core.SCHEDULE_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
 IN_CLASS = ("In class now", "Waiting for teacher")
 
 
 def class_rows(cfg: dict, now: dt.datetime, log_lines: list[str], running: bool) -> tuple[list[dict], str | None]:
     """Today's classes with a status, color and possible action (skip / leave / undo) each."""
-    sched = read_schedule()
-    if not sched or sched.get("date") != now.date().isoformat():
+    sched = read_json(core.SCHEDULE_PATH)
+    if sched.get("date") != now.date().isoformat():
         return [], None
     today = [ln for ln in log_lines if ln.startswith(now.date().isoformat())]
     lead = dt.timedelta(minutes=cfg["join_early_minutes"])
     default_len = dt.timedelta(minutes=cfg["default_class_minutes"])
-    always_skip = [s.lower() for s in cfg["skip_classes"]]
-    chosen = read_skips()
+    chosen = core.skipped_today()
     lengths = _class_lengths()
     learned = dict(lengths)
     rows = []
     for i, c in enumerate(sched.get("classes", [])):
         start = dt.datetime.fromisoformat(c["start"]).replace(tzinfo=None)
         hhmm, title = f"{start:%H:%M}", c["title"]
-        key = f"{core.norm(title)}@{hhmm}"
+        key = core.class_key(title, start)
         if c.get("end"):  # from its class link; remembered for the days it isn't known yet
             end = dt.datetime.fromisoformat(c["end"]).replace(tzinfo=None)
             learned[key] = int((end - start).total_seconds() // 60)
@@ -504,7 +498,7 @@ def class_rows(cfg: dict, now: dt.datetime, log_lines: list[str], running: bool)
                 else:
                     status, color = "In class now", "positive"
                 action = "skip" if lost else "leave"
-        elif any(k in f"{c.get('course', '')} {title}".lower() for k in always_skip):
+        elif blocked(cfg, c.get("course", ""), title):
             status, color = "Skipped (setting)", "grey-6"
         elif no_class:
             status, color = "No live class", "grey-6"
@@ -530,12 +524,25 @@ def class_rows(cfg: dict, now: dt.datetime, log_lines: list[str], running: bool)
                      "_start": start, "_end": end,
                      "_end_known": end_from != "guess"})
     if learned != lengths:
-        try:
-            LENGTHS_PATH.write_text(json.dumps(learned, indent=1, sort_keys=True), encoding="utf-8")
-        except OSError:
-            pass
+        with suppress(OSError):
+            write_json(LENGTHS_PATH, dict(sorted(learned.items())), indent=1)
     fetched = sched.get("fetched_at")
     return rows, t12(dt.datetime.fromisoformat(fetched).replace(tzinfo=None)) if fetched else None
+
+
+def day_stats(rows: list[dict]) -> dict[str, int]:
+    """Today's tally (classes skipped or left on purpose don't count): joined, to go, missed, over, counted."""
+    counted = [r for r in rows if not r["status"].startswith(("Skipped", "Left"))]
+    return {"joined": sum(r["color"] in ("positive", "info") for r in counted),
+            "to_go": sum(r["color"] in ("primary", "warning") for r in counted),
+            "missed": sum(r["color"] == "negative" for r in counted),
+            "ended": sum(r["status"] == "Ended" for r in counted), "counted": len(counted)}
+
+
+def progress(row: dict, now: dt.datetime) -> float:
+    """How far through a class (0-1)."""
+    total = (row["_end"] - row["_start"]).total_seconds()
+    return min(max((now - row["_start"]).total_seconds() / total, 0), 1) if total > 0 else 0
 
 
 LENGTHS_PATH = DATA / "class_lengths.json"  # minutes per class (title@start), learned from class links
@@ -543,8 +550,8 @@ LENGTHS_PATH = DATA / "class_lengths.json"  # minutes per class (title@start), l
 
 def _class_lengths() -> dict:
     try:
-        return {k: int(v) for k, v in json.loads(LENGTHS_PATH.read_text(encoding="utf-8")).items()}
-    except (OSError, ValueError, AttributeError):
+        return {k: int(v) for k, v in read_json(LENGTHS_PATH).items()}
+    except (TypeError, ValueError):
         return {}
 
 
@@ -552,12 +559,8 @@ def week_days(cfg: dict, now: dt.datetime, offset: int = 0) -> tuple[str, list[d
     """The Week tab: (heading, days, read-at) for this week (offset 0) or next week (1), from week.json.
     Days are Monday-Friday, plus Saturday/Sunday when they have classes. Each class: times, title, length,
     and whether it is happening now / over / skipped by a setting / not a live (Engageli) class."""
-    try:
-        data = json.loads(core.WEEK_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
+    data = read_json(core.WEEK_PATH)
     monday = now.date() - dt.timedelta(days=now.weekday()) + dt.timedelta(weeks=offset)
-    always_skip = [s.lower() for s in cfg.get("skip_classes", [])]
     by_day: dict[dt.date, list[dict]] = {monday + dt.timedelta(days=i): [] for i in range(7)}
     for e in data.get("events", []):
         start, end = core.parse_iso(e.get("start")), core.parse_iso(e.get("end"))
@@ -571,7 +574,7 @@ def week_days(cfg: dict, now: dt.datetime, offset: int = 0) -> tuple[str, list[d
             "t_start": t12z(start), "t_end": t12z(end), "title": e.get("title", ""), "course": e.get("course", ""),
             "length": until(end - start), "now": start <= now < end, "past": end <= now,
             "live": (e.get("platform") or "").lower() == "engageli",
-            "skipped": any(k in f"{e.get('course', '')} {e.get('title', '')}".lower() for k in always_skip),
+            "skipped": blocked(cfg, e.get("course", ""), e.get("title", "")),
             "_start": start})
     days = []
     for day, items in by_day.items():

@@ -123,28 +123,16 @@ def settle(win: auto.Control, seconds: float = 20) -> str:
     return last or ""
 
 
-def tabs() -> list[auto.Control]:
-    """All tabs (tab strip items) of the normal Chrome windows; Name = page title."""
-    out = []
-    for w in windows():
-        strip = w.TabControl(searchDepth=8)
-        if strip.Exists(0, 0):
-            out += [t for t in strip.GetChildren() if t.ControlTypeName == "TabItemControl"]
-    return out
+def tab_items(win: auto.Control) -> list[auto.Control]:
+    """A Chrome window's tabs (tab strip items; Name = page title)."""
+    strip = win.TabControl(searchDepth=8)
+    return [t for t in strip.GetChildren() if t.ControlTypeName == "TabItemControl"] if strip.Exists(0, 0) else []
 
 
 def find_tab(part: str | re.Pattern) -> tuple[auto.Control, auto.Control] | None:
     """(window, tab) of the first tab whose title contains `part` (text or pattern)."""
-    for w in windows():
-        strip = w.TabControl(searchDepth=8)
-        if not strip.Exists(0, 0):
-            continue
-        for t in strip.GetChildren():
-            name = t.Name or ""
-            if t.ControlTypeName == "TabItemControl" and (part.search(name) if isinstance(part, re.Pattern)
-                                                          else part in name):
-                return w, t
-    return None
+    hit = part.search if isinstance(part, re.Pattern) else lambda name: part in name
+    return next(((w, t) for w in windows() for t in tab_items(w) if hit(t.Name or "")), None)
 
 
 def select_tab(tab: auto.Control) -> None:
@@ -167,14 +155,12 @@ def close_tab(part: str) -> bool:
 
 
 def active_tab_title(win: auto.Control) -> str:
-    strip = win.TabControl(searchDepth=8)
-    if strip.Exists(0, 0):
-        for t in strip.GetChildren():
-            try:
-                if t.GetSelectionItemPattern().IsSelected:
-                    return t.Name
-            except Exception:
-                continue
+    for t in tab_items(win):
+        try:
+            if t.GetSelectionItemPattern().IsSelected:
+                return t.Name
+        except Exception:
+            continue
     return ""
 
 
@@ -190,11 +176,22 @@ def walk(root: auto.Control, max_depth: int = 80):
         yield ctrl
 
 
-def find(root: auto.Control, control_type: str, name_re: re.Pattern) -> auto.Control | None:
-    for c in walk(root):
-        if c.ControlTypeName == control_type and name_re.search(c.Name or ""):
-            return c
-    return None
+BUTTONS = ("ButtonControl", "HyperlinkControl")  # pages make some buttons links
+
+
+def find(root: auto.Control, types: str | tuple[str, ...], name_re: re.Pattern) -> auto.Control | None:
+    """The first control of that type (or types) whose name matches."""
+    types = (types,) if isinstance(types, str) else types
+    return next((c for c in walk(root) if c.ControlTypeName in types and name_re.search(c.Name or "")), None)
+
+
+def media_off(doc: auto.Control, camera: bool = True, mic: bool = True) -> None:
+    """Switch Engageli's camera / microphone off (their buttons say 'Turn camera off' while it is on)."""
+    for wanted, what in ((camera, "camera"), (mic, "microphone")):
+        toggle = find(doc, "ButtonControl", re.compile(rf"^turn {what} off$", re.I)) if wanted else None
+        if toggle:
+            press(toggle)
+            core.log.info("Turned the %s off", what)
 
 
 # ============================================================================ K12 dashboard
@@ -315,8 +312,7 @@ def read_dashboard(cfg: dict, restore: str | None = None) -> tuple[list[core.Slo
         # wait for the widgets to load, and select the "Class Connects" tab of Today's Focus
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            tab = find(doc, "TabItemControl", re.compile(r"^class\s*connects", re.I)) or \
-                find(doc, "ButtonControl", re.compile(r"^class\s*connects", re.I))
+            tab = find(doc, ("TabItemControl", "ButtonControl"), re.compile(r"^class\s*connects", re.I))
             if tab:
                 try:
                     tab.GetSelectionItemPattern().Select()
@@ -424,11 +420,7 @@ def join(link: str, camera_off: bool = True, mic_off: bool = True, timeout: floa
                 time.sleep(1.5)
                 continue
         if btn and btn.IsEnabled:
-            for wanted, what in ((camera_off, "camera"), (mic_off, "microphone")):
-                toggle = find(doc, "ButtonControl", re.compile(rf"^turn {what} off$", re.I)) if wanted else None
-                if toggle:
-                    press(toggle)
-                    core.log.info("Turned the %s off", what)
+            media_off(doc, camera_off, mic_off)
             core.log.info("Clicking 'Join live class'")
             press(btn)
             clicked = True
@@ -456,7 +448,7 @@ def open_recording(cfg: dict, title: str, nth: int, all_titles: list[str]) -> bo
         name = (c.Name or "").strip()
         if c.ControlTypeName == "TextControl" and name in titles:
             current = name
-        elif c.ControlTypeName in ("ButtonControl", "HyperlinkControl") and re.search(r"view\s*recording", name, re.I):
+        elif c.ControlTypeName in BUTTONS and re.search(r"view\s*recording", name, re.I):
             if current == title:
                 if seen.get(title, 0) == nth:
                     target = c
@@ -483,8 +475,7 @@ def open_recording(cfg: dict, title: str, nth: int, all_titles: list[str]) -> bo
         win, doc = wait_for_page(lambda u: "engageli" in u, 10) or (win, doc)
         btn = None if joined else find(doc, "ButtonControl", re.compile(r"^\s*join playback room\s*$", re.I))
         if not joined and not btn and withouts < 3:  # the camera/mic card comes before the playback lobby
-            without = find(doc, "ButtonControl", re.compile(r"continue without access", re.I)) or \
-                find(doc, "HyperlinkControl", re.compile(r"continue without access", re.I))
+            without = find(doc, BUTTONS, re.compile(r"continue without access", re.I))
             if shown(without):
                 press(without)
                 withouts += 1
@@ -492,17 +483,13 @@ def open_recording(cfg: dict, title: str, nth: int, all_titles: list[str]) -> bo
                 continue
         if not joined:
             if btn and btn.IsEnabled:
-                for what in ("camera", "microphone"):
-                    toggle = find(doc, "ButtonControl", re.compile(rf"^turn {what} off$", re.I))
-                    if toggle:
-                        press(toggle)
+                media_off(doc)
                 press(btn)
                 joined = True
                 time.sleep(5)
                 continue
         else:
-            tour = find(doc, "ButtonControl", re.compile(r"^\s*skip tour\s*$", re.I)) or \
-                find(doc, "HyperlinkControl", re.compile(r"^\s*skip tour\s*$", re.I))
+            tour = find(doc, BUTTONS, re.compile(r"^\s*skip tour\s*$", re.I))
             if tour:
                 press(tour)
                 time.sleep(1)

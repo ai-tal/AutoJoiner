@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 
 import backend as be
 import k12_autojoin as core
@@ -77,13 +78,11 @@ def fit_tooltip(lines: list[str], title: str) -> str:
 def status_summary(rows: list[dict], now: dt.datetime, cfg: dict, running: bool,
                    school_hours: bool) -> tuple[str, str, str]:
     """(icon dot, one-line menu status, multi-line hover tooltip with numbers)."""
-    counted = [r for r in rows if not r["status"].startswith(("Skipped", "Left"))]
-    joined = sum(r["color"] in ("positive", "info") for r in counted)
-    to_go = sum(r["color"] in ("primary", "warning") for r in counted)
-    tally = f"Today: {joined} joined · {to_go} to go" if rows else ""
+    stats = be.day_stats(rows)
+    tally = f"Today: {stats['joined']} joined · {stats['to_go']} to go" if rows else ""
     lead = dt.timedelta(minutes=cfg.get("join_early_minutes", 5))
     cur = current_class(rows, now)
-    nxt = next((r for r in counted if r["color"] == "primary"), None)
+    nxt = next((r for r in rows if r["color"] == "primary"), None)
 
     def next_line() -> str:
         if not nxt:
@@ -93,8 +92,7 @@ def status_summary(rows: list[dict], now: dt.datetime, cfg: dict, running: bool,
         return f"Next: {nxt['title']} at {be.t12(nxt['_start'])} ({when})"
 
     if cur:
-        total = (cur["_end"] - cur["_start"]).total_seconds()
-        pct = int(min(max((now - cur["_start"]).total_seconds() / total, 0), 1) * 100) if total > 0 else 0
+        pct = int(be.progress(cur, now) * 100)
         left = f"{be.until(cur['_end'] - now)} left (ends {be.t12(cur['_end'])})"
         if cur["status"] == "In class now":
             dot, head = "green", f"In class: {cur['title']}"
@@ -125,13 +123,11 @@ def status_summary(rows: list[dict], now: dt.datetime, cfg: dict, running: bool,
 
 
 def play_alarm() -> None:
-    try:
+    with suppress(Exception):
         import winsound
         for _ in range(3):
             winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS)
             time.sleep(0.4)
-    except Exception:
-        pass
 
 
 class Tray:
@@ -143,7 +139,7 @@ class Tray:
         self.running = False
         self.text = "Starting..."
         self.dot = "grey"
-        self.log_pos = core.LOG_PATH.stat().st_size if core.LOG_PATH.exists() else 0
+        self.log = be.LogTail()  # notifications come from the lines the auto-joiner logs from now on
         self.alarmed: dict[str, dt.datetime] = {}
         self.autostart: bool | None = None  # starts with Windows: True / paused: False / not installed: None
         self.ticks = 0
@@ -169,10 +165,8 @@ class Tray:
 
     def stop(self) -> None:
         self.stop_event.set()
-        try:
+        with suppress(Exception):
             self.icon.stop()
-        except Exception:
-            pass
 
     # ---------------------------------------------------------------- menu actions
     def open_panel(self, *_):
@@ -200,26 +194,10 @@ class Tray:
         self.on_quit()
 
     def notify(self, title: str, message: str) -> None:
-        try:
+        with suppress(Exception):
             self.icon.notify(message, title)
-        except Exception:
-            pass
 
     # ---------------------------------------------------------------- watching
-    def new_log_lines(self) -> list[str]:
-        if not core.LOG_PATH.exists():
-            return []
-        size = core.LOG_PATH.stat().st_size
-        if size < self.log_pos:
-            self.log_pos = 0
-        if size == self.log_pos:
-            return []
-        with core.LOG_PATH.open("rb") as f:
-            f.seek(self.log_pos)
-            chunk = f.read().decode("utf-8", "replace")
-        self.log_pos = size
-        return [ln for ln in chunk.splitlines() if ln.strip()]
-
     def tick(self) -> None:
         cfg = core.load_config()
         now = dt.datetime.now()
@@ -227,8 +205,8 @@ class Tray:
         self.running = status["running"] and not status["tool"]
         rows, _ = be.class_rows(cfg, now, be.read_log(150_000), self.running)
 
-        # notifications from new log lines
-        for ln in self.new_log_lines():
+        # notifications from new log lines (none for a cleared log's old lines)
+        for ln in self.log.read() or []:
             n = notification_for(ln)
             if n and cfg.get("notifications", True):
                 self.notify(*n)

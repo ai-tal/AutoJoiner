@@ -24,9 +24,9 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -35,6 +35,9 @@ import keyring
 from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PWTimeout
+
+# the shared schedule rules (other modules also use them as core.X)
+from scheduling import Slot, apply_calendar, blocked, class_key, norm, parse_iso, plan, schedule_table, sleep_seconds
 
 # The program's own folder: the project folder (this file is in its src\ folder), or the .exe's folder.
 HERE = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
@@ -49,21 +52,6 @@ LOG_PATH = DATA_DIR / "k12_autojoin.log"
 DUMP_DIR = DATA_DIR / "dumps"
 SCHEDULE_PATH = DATA_DIR / "schedule.json"
 WEEK_PATH = DATA_DIR / "week.json"  # this week's and next week's classes, from K12's calendar (the Week tab)
-LEGACY_ITEMS = ("config.json", "k12_autojoin.log", "schedule.json", "control.json", "dumps", "chrome-profile")
-
-
-def prepare_data_dir() -> None:
-    """Create the data folder; the first time, move data from the old location (the script's folder)."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if getattr(sys, "frozen", False) or HERE.resolve() == DATA_DIR.resolve():
-        return
-    for name in LEGACY_ITEMS:
-        old, new = HERE / name, DATA_DIR / name
-        if old.exists() and not new.exists():
-            try:
-                shutil.move(str(old), str(new))
-            except OSError:
-                pass  # e.g. the old browser profile is still in use: a new one is made (and logged in) instead
 KEYRING_SERVICE = "k12-autojoin"
 HOME_URL = "https://home.k12.com/"
 
@@ -123,25 +111,56 @@ def now_local() -> dt.datetime:
     return dt.datetime.now().astimezone()
 
 
+def read_json(path: Path) -> dict:
+    """A JSON file's object, or {} if it is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_json(path: Path, data, indent: int = 2) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=indent), encoding="utf-8")
+
+
+def modified(path: Path) -> int | None:
+    """When the file last changed (None if it doesn't exist): tells when to re-read it."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        cfg.update(saved)
-        if not saved.get("recess_skipped_by_default"):  # one time: Recess isn't required, skip it like new setups
-            if not any("recess" in s.lower() for s in cfg["skip_classes"]):
-                cfg["skip_classes"] = list(cfg["skip_classes"]) + ["Recess"]
-            cfg["recess_skipped_by_default"] = True
-            try:
-                CONFIG_PATH.write_text(json.dumps({**saved, "skip_classes": cfg["skip_classes"],
-                                                   "recess_skipped_by_default": True}, indent=2), encoding="utf-8")
-            except OSError:
-                pass
-    else:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps({**DEFAULT_CONFIG, "recess_skipped_by_default": True}, indent=2),
-                               encoding="utf-8")
+    """The settings: config.json over DEFAULT_CONFIG. Raises ValueError if config.json isn't valid JSON."""
+    if not CONFIG_PATH.exists():
+        write_json(CONFIG_PATH, {**DEFAULT_CONFIG, "recess_skipped_by_default": True})
+    saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg = {**DEFAULT_CONFIG, **saved}
+    if not saved.get("recess_skipped_by_default"):  # one time: Recess isn't required, skip it like new setups
+        if not any("recess" in s.lower() for s in cfg["skip_classes"]):
+            cfg["skip_classes"] = [*cfg["skip_classes"], "Recess"]
+        cfg["recess_skipped_by_default"] = True
+        with suppress(OSError):
+            write_json(CONFIG_PATH, {**saved, "skip_classes": cfg["skip_classes"], "recess_skipped_by_default": True})
     return cfg
+
+
+def live_settings(cfg: dict):
+    """The settings before each pass of a main loop: config.json is re-read when it changes, so the control
+    panel's Save applies without a restart. A broken file keeps the last good settings."""
+    seen = modified(CONFIG_PATH)
+    while True:
+        if (now := modified(CONFIG_PATH)) != seen:
+            seen = now
+            try:
+                cfg = load_config()
+                log.info("Reloaded config.json (hours %s-%s)", cfg["school_start"], cfg["school_end"])
+            except (OSError, ValueError) as e:
+                log.error("config.json has an error, keeping the previous settings: %s", e)
+        yield cfg
 
 
 def setup_logging() -> None:
@@ -190,15 +209,6 @@ def keep_awake(on: bool) -> None:
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x1, 0x2
     flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if on else 0)
     ctypes.windll.kernel32.SetThreadExecutionState(flags)
-
-
-def parse_iso(s: str | None) -> dt.datetime | None:
-    if not s:
-        return None
-    try:
-        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone()
-    except ValueError:
-        return None
 
 
 def times_from_text(text: str, today: dt.date) -> list[dt.datetime]:
@@ -262,11 +272,8 @@ def ensure_home(page: Page, cfg: dict, state: dict) -> bool:
     except PWTimeout:
         log.warning("Dashboard did not appear (url=%s)", page.url)
         return False
-    # let the widgets fetch their data
-    try:
+    with suppress(PWTimeout):  # let the widgets fetch their data
         page.wait_for_load_state("networkidle", timeout=15_000)
-    except PWTimeout:
-        pass
     return True
 
 
@@ -360,27 +367,29 @@ def scan_events(page: Page, card: Locator) -> list[ClassEvent]:
     n = items.count()
     if n:
         return [describe(items.nth(i), i, today) for i in range(n)]
+    events: dict[str, ClassEvent] = {}  # fallback: only the visible slide is in the DOM
+    for _ in each_slide(page, card):
+        ev = describe(card, None, today)
+        if ev.text in events:
+            break
+        events[ev.text] = ev
+    return list(events.values())
 
-    # Fallback: only the visible slide is in the DOM -> step through with the arrows.
-    events, seen = [], set()
-    prev = card.locator('[data-slot="carousel-previous"]')
-    nxt = card.locator('[data-slot="carousel-next"]')
+
+def each_slide(page: Page, card: Locator):
+    """Rewind the Events carousel to its first slide, then show the slides one by one (yields at each)."""
+    prev, nxt = card.locator('[data-slot="carousel-previous"]'), card.locator('[data-slot="carousel-next"]')
     for _ in range(20):
         if prev.is_disabled():
             break
         prev.click()
         page.wait_for_timeout(300)
     for _ in range(20):
-        ev = describe(card, None, today)
-        if ev.text in seen:
-            break
-        seen.add(ev.text)
-        events.append(ev)
+        yield
         if nxt.is_disabled():
             break
         nxt.click()
         page.wait_for_timeout(400)
-    return events
 
 
 # ----------------------------------------------------------------------------- daily schedule
@@ -403,24 +412,6 @@ FOCUS_ROWS_JS = r"""
   return [...rows].map(r => r.innerText || r.textContent || '');
 }
 """
-
-
-def norm(s: str) -> str:
-    return re.sub(r"\s+", " ", s).strip().lower()
-
-
-@dataclass
-class Slot:
-    """One class in today's schedule."""
-    title: str
-    course: str
-    start: dt.datetime
-    end: dt.datetime | None
-    sources: list[str]
-
-    def to_json(self) -> dict:
-        return {"title": self.title, "course": self.course, "start": self.start.isoformat(),
-                "end": self.end.isoformat() if self.end else None, "sources": self.sources}
 
 
 def parse_focus_row(text: str, today: dt.date) -> Slot | None:
@@ -455,12 +446,7 @@ def read_todays_focus(page: Page) -> list[Slot]:
         except PlaywrightError:
             continue
     today = now_local().date()
-    slots = []
-    for text in page.evaluate(FOCUS_ROWS_JS):
-        s = parse_focus_row(text, today)
-        if s:
-            slots.append(s)
-    return slots
+    return [s for s in (parse_focus_row(text, today) for text in page.evaluate(FOCUS_ROWS_JS)) if s]
 
 
 def event_title(ev: ClassEvent) -> str:
@@ -511,29 +497,17 @@ def save_week(data: dict | None) -> int:
     events = [{"title": e.get("title") or "", "course": e.get("courseName") or "", "start": e.get("startAt"),
                "end": e.get("endAt"), "platform": e.get("platform") or "", "attendance": e.get("attendance") or ""}
               for e in data["events"] if e.get("startAt") and not e.get("allDay")]
-    WEEK_PATH.write_text(json.dumps({"fetched_at": now_local().isoformat(timespec="seconds"), "from": first.isoformat(),
-                                     "to": last.isoformat(), "events": events}, indent=1), encoding="utf-8")
+    write_json(WEEK_PATH, {"fetched_at": now_local().isoformat(timespec="seconds"), "from": first.isoformat(),
+                           "to": last.isoformat(), "events": events}, indent=1)
     return len(events)
 
 
-def apply_calendar(slots: list[Slot], data: dict | None) -> int:
-    """Set each class's end time from K12's calendar data. Returns how many classes it matched."""
-    events = []
-    for e in (data or {}).get("events", []) if isinstance(data, dict) else []:
-        start, end = parse_iso(e.get("startAt")), parse_iso(e.get("endAt"))
-        if start and end:
-            events.append((norm(e.get("title") or ""), start, end))
-    matched = 0
-    for s in slots:
-        same_time = [ev for ev in events if ev[1] == s.start]
-        hit = next((ev for ev in same_time if ev[0] == norm(s.title)),
-                   same_time[0] if len(same_time) == 1 else None)
-        if hit:
-            s.end = hit[2]
-            matched += 1
-            if "calendar" not in s.sources:
-                s.sources.append("calendar")
-    return matched
+def save_schedule(slots: list[Slot]) -> str:
+    """Save today's classes to schedule.json (the control panel shows them); returns them as a log line."""
+    now = now_local()
+    write_json(SCHEDULE_PATH, {"date": now.date().isoformat(), "fetched_at": now.isoformat(timespec="seconds"),
+                               "classes": [s.to_json() for s in slots]})
+    return schedule_table(slots)
 
 
 def read_calendar(home: Page) -> dict | None:
@@ -569,38 +543,26 @@ def fetch_schedule(home: Page, cfg: dict, state: dict) -> tuple[list[Slot], bool
         # e.g. the internet dropped or K12 is slow: an empty read must not wipe today's good schedule
         log.warning("Today's classes couldn't be read (nothing found); keeping the earlier schedule")
         return None
-    data = {"date": now_local().date().isoformat(), "fetched_at": now_local().isoformat(timespec="seconds"),
-            "classes": [s.to_json() for s in slots]}
-    SCHEDULE_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    table = "; ".join(f"{s.start:%H:%M}{'-' + format(s.end, '%H:%M') if s.end else ''} {s.title}" for s in slots)
     log.info("Schedule (%d from Today's Focus, %d from Events, %d end times from the calendar): %s", len(focus),
-             len(events), sum("calendar" in s.sources for s in slots), table or "(none)")
+             len(events), sum("calendar" in s.sources for s in slots), save_schedule(slots) or "(none)")
     return slots, bool(focus)
 
 
-def class_key(title: str, start: dt.datetime | None) -> str:
-    """Identifies one class today, e.g. 'math k_faust_t1_hr f@11:30' (used by control.json)."""
-    return f"{norm(title)}@{start:%H:%M}" if start else f"{norm(title)}@"
+def control() -> dict:
+    """Today's requests from the control panel (control.json): Skip / Leave choices and 'play recording'."""
+    today = now_local().date().isoformat()
+    data = read_json(CONTROL_PATH)
+    return data if data.get("date") == today else {"date": today, "skip": []}
 
 
 def skipped_today() -> set[str]:
     """Classes the user chose to Skip / Leave today in the control panel."""
-    try:
-        data = json.loads(CONTROL_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
-    if data.get("date") != now_local().date().isoformat():
-        return set()
-    return set(data.get("skip", []))
+    return set(control().get("skip", []))
 
 
 def pending_play(state: dict) -> dict | None:
     """A 'play recording' request from the control panel (control.json), if one is new."""
-    try:
-        data = json.loads(CONTROL_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    req = data.get("play")
+    req = read_json(CONTROL_PATH).get("play")
     if not req or req.get("requested") == state.get("play_done"):
         return None
     try:
@@ -614,15 +576,10 @@ def pending_play(state: dict) -> dict | None:
 
 def nap(seconds: float) -> None:
     """Sleep, but wake up at once when the control panel writes a request (control.json changes)."""
-    def stamp():
-        try:
-            return CONTROL_PATH.stat().st_mtime
-        except OSError:
-            return None
-    start, end = stamp(), time.monotonic() + seconds
+    start, end = modified(CONTROL_PATH), time.monotonic() + seconds
     while time.monotonic() < end:
         time.sleep(min(1.0, max(0.0, end - time.monotonic())))
-        if stamp() != start:
+        if modified(CONTROL_PATH) != start:
             return
 
 
@@ -676,22 +633,7 @@ def open_event(ctx: BrowserContext, home: Page, ev: ClassEvent) -> Page | None:
             log.warning("Could not scroll the carousel to %s", ev.short())
         target = go_button(item).first
     else:
-        target = None
-        nxt = card.locator('[data-slot="carousel-next"]')
-        prev = card.locator('[data-slot="carousel-previous"]')
-        for _ in range(20):
-            if prev.is_disabled():
-                break
-            prev.click()
-            home.wait_for_timeout(300)
-        for _ in range(20):
-            if ev.label in card.inner_text():
-                target = go_button(card).first
-                break
-            if nxt.is_disabled():
-                break
-            nxt.click()
-            home.wait_for_timeout(400)
+        target = next((go_button(card).first for _ in each_slide(home, card) if ev.label in card.inner_text()), None)
         if target is None:
             return None
 
@@ -818,10 +760,8 @@ def enter_classroom(ctx: BrowserContext, first: Page, timeout_s: int = 120,
                     media_off: tuple[bool, bool] = (True, True)) -> Page | None:
     """Allow camera/mic, switch them off (media_off = camera, mic), and click 'Join class'.
     Returns the joined page, or None."""
-    try:
+    with suppress(PlaywrightError):  # (a timeout is a PlaywrightError too)
         first.wait_for_load_state("domcontentloaded", timeout=60_000)
-    except (PWTimeout, PlaywrightError):
-        pass
     log.info("Class page: %s", describe_pages(classroom_pages(ctx, first)))
     allow_clicks = join_clicks = 0
     deadline = time.monotonic() + timeout_s
@@ -907,10 +847,8 @@ def launch(pw, cfg: dict, bad: set) -> tuple[BrowserContext, Page]:
             bad.add(channel)
             log.warning("%s closed right after starting (%s); trying the next browser", name, last)
             if ctx is not None:
-                try:
+                with suppress(Exception):
                     ctx.close()
-                except Exception:
-                    pass
             continue
         if cfg["mute_home_page"]:
             ctx.add_init_script(MUTE_HOME_JS)
@@ -940,15 +878,10 @@ def poll(ctx: BrowserContext, cfg: dict, state: dict, dry_run: bool, wanted: lis
     now = now_local()
     joined: dict[str, JoinRecord] = state["joined"]
     active = [j for j in joined.values() if not j.page.is_closed() and j.end > now]
-    skip = [s.lower() for s in cfg["skip_classes"]]
-
     chosen = skipped_today()
     for ev in sorted(events, key=lambda e: e.start or now):
-        if not ev.available or ev.key in joined:
-            continue
-        if class_key(event_title(ev), ev.start) in chosen:
-            continue
-        if any(s in ev.text.lower() for s in skip):
+        if not ev.available or ev.key in joined or class_key(event_title(ev), ev.start) in chosen \
+                or blocked(cfg, ev.text):
             continue
         if wanted is not None:
             matches = [w for w in wanted if norm(w.title) in norm(ev.text) and (ev.start is None or ev.start == w.start)]
@@ -1004,12 +937,8 @@ def poll(ctx: BrowserContext, cfg: dict, state: dict, dry_run: bool, wanted: lis
             # close a leftover redirect tab, if the class opened in another one
             if class_page is not joined_page and not class_page.is_closed() and class_page is not state["home"]:
                 class_page.close()
-            rec = JoinRecord(ev, joined_page, end, last_action=now_local(), class_url=joined_page.url)
-            rec.state = classroom_state(joined_page)
-            log.info("%s: %s", "Waiting room" if rec.state == "waiting" else "In class", ev.short())
-            if rec.state == "room":
-                turn_off_media(joined_page, *media_prefs(cfg))
-            joined[ev.key] = rec
+            joined[ev.key] = landed(JoinRecord(ev, joined_page, end, last_action=now_local(), class_url=joined_page.url),
+                                    cfg)
             state["attempts"][ev.key] = 0  # a later rejoin (tab closed, bounced) gets fresh attempts
         else:
             left = MAX_JOIN_ATTEMPTS - attempts - 1
@@ -1025,6 +954,16 @@ def poll(ctx: BrowserContext, cfg: dict, state: dict, dry_run: bool, wanted: lis
 
 def media_prefs(cfg: dict) -> tuple[bool, bool]:
     return bool(cfg.get("camera_off", True)), bool(cfg.get("mic_off", True))
+
+
+def landed(j: JoinRecord, cfg: dict, how: str = "") -> JoinRecord:
+    """After a (re)join: note whether it is in Engageli's waiting room or in the class (the control panel and
+    the tray read these log lines), and switch camera/mic off on entering the room."""
+    j.state = classroom_state(j.page)
+    log.info("%s: %s%s", "Waiting room" if j.state == "waiting" else "In class", j.event.short(), how)
+    if j.state == "room":
+        turn_off_media(j.page, *media_prefs(cfg))
+    return j
 
 
 PLAYBACK_PATTERNS = ('#playback-join-classroom-button, [data-testid="playback-join-classroom-button"]',
@@ -1146,11 +1085,8 @@ def rejoin_directly(ctx: BrowserContext, cfg: dict, j: JoinRecord) -> bool:
             page.close()
         return False
     j.page, j.closed_noted, j.last_action = joined, False, now_local()
-    j.state = classroom_state(joined)
     log.info("Joined %s (rejoined in %d s)", j.event.short(), time.monotonic() - started)
-    log.info("%s: %s", "Waiting room" if j.state == "waiting" else "In class", j.event.short())
-    if j.state == "room":
-        turn_off_media(joined, *media_prefs(cfg))
+    landed(j, cfg)
     return True
 
 
@@ -1205,8 +1141,7 @@ def watch_classes(ctx: BrowserContext, cfg: dict, state: dict) -> bool:
                     j.page.close()
                     del state["joined"][key]  # the schedule loop opens the link again
                 else:
-                    j.state = classroom_state(j.page)
-                    log.info("%s: %s (rejoined)", "Waiting room" if j.state == "waiting" else "In class", name)
+                    landed(j, cfg, " (rejoined)")
 
             elif st == "waiting":
                 started = j.event.start or j.last_action or now
@@ -1215,15 +1150,10 @@ def watch_classes(ctx: BrowserContext, cfg: dict, state: dict) -> bool:
                     j.last_action = now
                     j.page.reload(wait_until="domcontentloaded", timeout=60_000)
                     if enter_classroom(ctx, j.page, timeout_s=90, media_off=media_prefs(cfg)):
-                        j.state = classroom_state(j.page)
+                        landed(j, cfg)
         except PlaywrightError as e:
             log.debug("class check failed for %s: %s", name, e)
     return active
-
-
-def lead_time(cfg: dict, state: dict, now: dt.datetime) -> dt.timedelta:
-    in_class = any(not j.page.is_closed() and j.end > now for j in state["joined"].values())
-    return dt.timedelta(minutes=cfg["switch_early_minutes"] if in_class else cfg["join_early_minutes"])
 
 
 def scheduled_step(ctx: BrowserContext, cfg: dict, state: dict, dry_run: bool) -> float:
@@ -1250,15 +1180,8 @@ def scheduled_step(ctx: BrowserContext, cfg: dict, state: dict, dry_run: bool) -
         return min(cfg["poll_seconds"], cap)
 
     now = now_local()
-    skip = [s.lower() for s in cfg["skip_classes"]]
-    chosen = skipped_today()
-    default_len = dt.timedelta(minutes=cfg["default_class_minutes"])
-    pending = [s for s in state["schedule"]
-               if not slot_done(s, state) and now < (s.end or s.start + default_len)
-               and class_key(s.title, s.start) not in chosen
-               and not any(k in f"{s.course} {s.title}".lower() for k in skip)]
-    lead = lead_time(cfg, state, now)
-    due = [s for s in pending if now >= s.start - lead]
+    busy = any(not j.page.is_closed() and j.end > now for j in state["joined"].values())
+    due, nxt, lead = plan(state["schedule"], cfg, now, busy, skipped_today(), lambda s, _: slot_done(s, state))
     if due:
         poll(ctx, cfg, state, dry_run, wanted=due)
         still = [s for s in due if not slot_done(s, state)]
@@ -1268,14 +1191,11 @@ def scheduled_step(ctx: BrowserContext, cfg: dict, state: dict, dry_run: bool) -
                 state["waiting_link"][s.title] = s.start
         return min(30, cap) if still else 1
 
-    upcoming = [s.start - lead for s in pending]
-    wake = min(upcoming + [state["schedule_refresh_at"]])
-    nxt = min(pending, key=lambda s: s.start) if pending else None
     msg = f"Next: {nxt.title} at {nxt.start:%H:%M} (joining {nxt.start - lead:%H:%M})" if nxt else "No more classes today"
     if state.get("last_next_msg") != msg:
         log.info(msg)
         state["last_next_msg"] = msg
-    return max(1.0, min((wake - now_local()).total_seconds(), cap))
+    return sleep_seconds(nxt, lead, state["schedule_refresh_at"], now_local(), cap)
 
 
 def run(cfg: dict, args) -> None:
@@ -1296,19 +1216,8 @@ def run_with_driver(cfg: dict, args, state: dict) -> bool:
     closed = {"flag": False}
     tool = args.once or args.schedule or args.dump
 
-    cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
     with sync_playwright() as pw:
-        while True:
-            # pick up config.json edits without a restart
-            mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
-            if mtime != cfg_mtime:
-                cfg_mtime = mtime
-                try:
-                    cfg = load_config()
-                    log.info("Reloaded config.json (hours %s-%s)", cfg["school_start"], cfg["school_end"])
-                except (ValueError, OSError) as e:
-                    log.error("config.json has an error, keeping the previous settings: %s", e)
-
+        for cfg in live_settings(cfg):
             now = now_local()
             if state["day"] != now.date():
                 state.update(day=now.date(), joined={}, attempts={}, last_summary=None, waiting_for=None,
@@ -1321,10 +1230,8 @@ def run_with_driver(cfg: dict, args, state: dict) -> bool:
             if outside and not play:
                 if ctx is not None and not state["playback"]:  # keep it while a recording is being watched
                     log.info("Outside school hours: closing browser")
-                    try:
+                    with suppress(PlaywrightError):
                         ctx.close()
-                    except PlaywrightError:
-                        pass
                     ctx = None
                     keep_awake(False)
                 if args.once:
@@ -1336,10 +1243,8 @@ def run_with_driver(cfg: dict, args, state: dict) -> bool:
             try:
                 if ctx is None or closed["flag"] or state["home"] is None:
                     if ctx is not None:  # the old browser is gone or unusable: start cleanly
-                        try:
+                        with suppress(Exception):
                             ctx.close()
-                        except Exception:
-                            pass
                     ctx, closed["flag"] = None, False
                     new_ctx, page = launch(pw, cfg, state["bad_browsers"])
                     new_ctx.on("close", lambda _: closed.__setitem__("flag", True))
@@ -1436,12 +1341,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.schedule:
         args.ignore_hours = True
 
-    prepare_data_dir()
     cfg = load_config()
     if args.set_password:
         if not cfg["username"]:
             cfg["username"] = input("K12 username: ").strip()
-            CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            write_json(CONFIG_PATH, cfg)
         pw = getpass.getpass(f"K12 password for {cfg['username']}: ")
         keyring.set_password(KEYRING_SERVICE, cfg["username"], pw)
         print("Saved in Windows Credential Manager (service 'k12-autojoin').")

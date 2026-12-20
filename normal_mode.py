@@ -9,10 +9,9 @@ tray, notifications and late-join alarm work unchanged.
 from __future__ import annotations
 
 import datetime as dt
-import json
-import time
 from dataclasses import dataclass
 
+import chrome_ui as cu
 import k12_autojoin as core
 from k12_autojoin import log
 
@@ -34,10 +33,7 @@ def short(s: core.Slot) -> str:
 
 
 def save_schedule(slots: list[core.Slot], st: dict) -> None:
-    data = {"date": core.now_local().date().isoformat(), "fetched_at": core.now_local().isoformat(timespec="seconds"),
-            "classes": [s.to_json() for s in slots]}
-    core.SCHEDULE_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    table = "; ".join(f"{s.start:%H:%M}{'-' + format(s.end, '%H:%M') if s.end else ''} {s.title}" for s in slots)
+    table = core.save_schedule(slots)
     if table != st.get("last_table"):  # log only changes (the dashboard is read before every join)
         st["last_table"] = table
         log.info("Schedule (%d from Today's Focus, %d end times from the calendar, read in normal Chrome): %s",
@@ -46,7 +42,6 @@ def save_schedule(slots: list[core.Slot], st: dict) -> None:
 
 def read(cfg: dict, st: dict) -> list | None:
     """Read the dashboard in Chrome; update the schedule (keeping it if the read came back empty)."""
-    import chrome_ui as cu
     now = core.now_local()
     in_class = next((j.title for j in st.get("joined", {}).values() if not j.left and j.title and now < j.end), None)
     result = cu.read_dashboard(cfg, restore=in_class)  # then show the class tab again
@@ -63,11 +58,11 @@ def read(cfg: dict, st: dict) -> list | None:
             log.warning("Couldn't read K12's calendar in Chrome; end times come from the class links")
     else:
         core.apply_calendar(slots, st.get("calendar"))
-    for s in slots:  # otherwise end times come from the class links once they're open
-        link = next((l for l in links if l.start == s.start), None)
-        s.end = s.end or (link.end if link else None)
-        old = next((o for o in st["schedule"] if o.title == s.title and o.start == s.start), None)
-        s.end = s.end or (old.end if old else None)
+    # otherwise from the class links once they're open, else from the earlier read (the first match wins)
+    link_end = {l.start: l.end for l in reversed(links)}
+    old_end = {(o.title, o.start): o.end for o in reversed(st["schedule"])}
+    for s in slots:
+        s.end = s.end or link_end.get(s.start) or old_end.get((s.title, s.start))
     if slots or not st["schedule"]:
         st["schedule"] = slots
         save_schedule(slots, st)
@@ -77,27 +72,19 @@ def read(cfg: dict, st: dict) -> list | None:
 
 
 def run(cfg: dict, args) -> None:
-    import chrome_ui as cu
     if not cu.chrome_path():
         log.error("'My normal Chrome' needs Google Chrome, which isn't installed")
         return
     log.info("Mode: my normal Chrome (classes open in your regular Chrome)")
     st = {"day": None}
-    cfg_mtime = core.CONFIG_PATH.stat().st_mtime if core.CONFIG_PATH.exists() else None
-    while True:
-        mtime = core.CONFIG_PATH.stat().st_mtime if core.CONFIG_PATH.exists() else None
-        if mtime != cfg_mtime:
-            cfg_mtime, cfg = mtime, core.load_config()
-            log.info("Reloaded config.json (hours %s-%s)", cfg["school_start"], cfg["school_end"])
+    for cfg in core.live_settings(cfg):
         now = core.now_local()
         if st["day"] != now.date():
             st.update(day=now.date(), schedule=[], refresh_at=now, joined={}, attempts={}, waiting_link=set())
         play = None if (args.once or args.schedule) else core.pending_play(st)
         if play:  # "play recording" from the control panel - also outside school hours
             try:
-                import chrome_ui as cu
-                titles = [c["title"] for c in (json.loads(core.SCHEDULE_PATH.read_text(encoding="utf-8"))
-                                               .get("classes", []) if core.SCHEDULE_PATH.exists() else [])]
+                titles = [c["title"] for c in core.read_json(core.SCHEDULE_PATH).get("classes", [])]
                 cu.open_recording(cfg, play["title"], int(play.get("nth", 0)), titles or [play["title"]])
             except Exception:
                 log.exception("Opening the recording failed")
@@ -118,7 +105,6 @@ def run(cfg: dict, args) -> None:
 
 
 def step(cfg: dict, st: dict, args) -> float:
-    import chrome_ui as cu
     now = core.now_local()
     if now >= st["refresh_at"] or args.schedule:
         links = read(cfg, st)
@@ -131,9 +117,9 @@ def step(cfg: dict, st: dict, args) -> float:
     # ---- watch the classes we joined
     in_class = False
     for key, j in list(st["joined"].items()):
-        if now >= j.end:
+        if args.dry_run or now >= j.end:  # a test run joined nothing: nothing to watch
             continue
-        if core.class_key(j.slot.title, j.slot.start) in chosen:
+        if key in chosen:
             if not j.left:
                 log.info("Leaving %s (Leave was chosen in the control panel)", short(j.slot))
                 cu.close_tab(j.title)
@@ -159,14 +145,8 @@ def step(cfg: dict, st: dict, args) -> float:
 
     # ---- join what's due
     default_len = dt.timedelta(minutes=cfg["default_class_minutes"])
-    always_skip = [s.lower() for s in cfg["skip_classes"]]
-    lead = dt.timedelta(minutes=cfg["switch_early_minutes"] if in_class else cfg["join_early_minutes"])
-    pending = [s for s in st["schedule"]
-               if core.class_key(s.title, s.start) not in st["joined"] and now < (s.end or s.start + default_len)
-               and core.class_key(s.title, s.start) not in chosen
-               and not any(k in f"{s.course} {s.title}".lower() for k in always_skip)
-               and st["attempts"].get(core.class_key(s.title, s.start), 0) < MAX_ATTEMPTS]
-    due = [s for s in pending if now >= s.start - lead]
+    due, upcoming, lead = core.plan(st["schedule"], cfg, now, in_class, chosen,
+                                    lambda _, key: key in st["joined"] or st["attempts"].get(key, 0) >= MAX_ATTEMPTS)
     if due:
         s = due[0]
         key = core.class_key(s.title, s.start)
@@ -207,6 +187,4 @@ def step(cfg: dict, st: dict, args) -> float:
 
     if args.once:
         log.info("Nothing to join right now")
-    upcoming = [s.start - lead for s in pending]
-    wake = min(upcoming + [st["refresh_at"]])
-    return max(1.0, min((wake - core.now_local()).total_seconds(), 20 if in_class else 60))
+    return core.sleep_seconds(upcoming, lead, st["refresh_at"], core.now_local(), 20 if in_class else 60)

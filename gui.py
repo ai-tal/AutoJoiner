@@ -111,13 +111,11 @@ import argparse
 import asyncio
 import ctypes
 import datetime as dt
-import json
 import re
 import threading
 import urllib.request
 from pathlib import Path
 
-import keyring
 from nicegui import app, run, ui
 
 import backend as be
@@ -286,7 +284,8 @@ def index() -> None:
         set();
       })();
     </script>""")
-    S: dict = {"status": {"running": False}, "task": None, "cfg": core.load_config(), "log_pos": 0}
+    S: dict = {"status": {"running": False}, "task": None, "cfg": core.load_config()}
+    log_tail = be.LogTail()
 
     # ---------------------------------------------------------------- header
     with ui.header().classes("items-center justify-between px-6 py-2 shadow-md"):
@@ -347,15 +346,14 @@ def index() -> None:
                 .classes("text-xs opacity-60")
             ui.button("Read now", icon="sync", on_click=lambda: tool_schedule()).props("flat dense")
         if not any(d["items"] for d in days):
-            with ui.card().props("flat bordered").classes("w-full p-6 items-center"):
+            with card("w-full p-6 items-center"):
                 ui.icon("event_busy", size="40px").classes("opacity-40")
                 ui.label("No classes found for this week yet. The week is read from K12's calendar together "
                          "with today's schedule - press Read now.").classes("text-sm opacity-70 text-center")
             return
         with ui.grid(columns=len(days)).classes("w-full gap-3 items-start"):
             for d in days:
-                with ui.card().props("flat bordered").classes(
-                        "p-0 gap-0 overflow-hidden" + (" k12-wk-today" if d["today"] else "")):
+                with card("p-0 gap-0 overflow-hidden" + (" k12-wk-today" if d["today"] else "")):
                     with ui.row().classes("w-full items-baseline gap-2 px-3 py-2 k12-wk-head"):
                         ui.label(d["name"]).classes("text-base font-bold")
                         ui.label(d["label"]).classes("text-sm opacity-70")
@@ -387,7 +385,7 @@ def index() -> None:
         # ============================================================ dashboard
         with ui.tab_panel(tab_dash).classes("p-4"):
             # shown until the K12 login is saved: the auto-joiner can't start without it
-            with ui.card().props("flat bordered").classes("w-full p-4 mb-4 bg-amber-1") as cred_banner:
+            with card("w-full p-4 mb-4 bg-amber-1") as cred_banner:
                 with ui.row().classes("w-full items-center no-wrap gap-3"):
                     ui.icon("key", size="28px").classes("text-warning")
                     with ui.column().classes("gap-0 flex-1"):
@@ -398,7 +396,7 @@ def index() -> None:
             cred_banner.set_visibility(False)
             with ui.grid(columns=3).classes("w-full gap-4"):
                 # status
-                with ui.card().props("flat bordered").classes("p-5"):
+                with card("p-5"):
                     ui.label("AUTO-JOINER").classes("text-xs font-semibold opacity-60 tracking-wider")
                     with ui.row().classes("items-center gap-3 mt-1 no-wrap"):
                         st_icon = ui.icon("circle", size="18px")
@@ -409,7 +407,7 @@ def index() -> None:
                         btn_stop = ui.button("Stop", icon="stop", color="negative", on_click=lambda: do_stop()).props("outline")
                         ui.button(icon="restart_alt", on_click=lambda: do_restart()).props("flat round").tooltip("Restart")
                 # next / current class
-                with ui.card().props("flat bordered").classes("p-5"):
+                with card("p-5"):
                     nx_head = ui.label("NEXT CLASS").classes("text-xs font-semibold opacity-60 tracking-wider")
                     nx_title = ui.label("-").classes("text-xl font-bold mt-1")
                     nx_time = ui.label("").classes("text-sm opacity-70")
@@ -424,13 +422,13 @@ def index() -> None:
                             nx_prog_end = ui.label("").classes("text-xs opacity-60")
                     nx_prog_box.set_visibility(False)
                 # today
-                with ui.card().props("flat bordered").classes("p-5"):
+                with card("p-5"):
                     ui.label("TODAY").classes("text-xs font-semibold opacity-60 tracking-wider")
                     with ui.row().classes("w-full justify-around mt-2"):
                         stats = {}
                         for key, label, color in (("joined", "joined", "text-positive"),
-                                                  ("left", "to go", "text-primary"),
-                                                  ("failed", "missed", "text-negative")):
+                                                  ("to_go", "to go", "text-primary"),
+                                                  ("missed", "missed", "text-negative")):
                             with ui.column().classes("items-center gap-1"):
                                 stats[key] = ui.label("0").classes(f"stat-num {color}")
                                 ui.label(label).classes("text-xs opacity-70")
@@ -438,7 +436,7 @@ def index() -> None:
 
             # schedule table
             # overflow-hidden: the table's square corners would cover the card's rounded ones
-            with ui.card().props("flat bordered").classes("w-full mt-4 p-0 overflow-hidden"):
+            with card("w-full mt-4 p-0 overflow-hidden"):
                 with ui.row().classes("w-full items-center justify-between px-5 pt-4"):
                     with ui.column().classes("gap-0"):
                         with ui.row().classes("items-baseline gap-2"):
@@ -514,78 +512,89 @@ def index() -> None:
         # ============================================================ settings
         with ui.tab_panel(tab_set).classes("p-4"):
             cfg = S["cfg"]
-            with ui.grid(columns=2).classes("w-full gap-4"):
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
-                    ui.label("School hours").classes("text-lg font-bold")
-                    ui.label("The browser is open on these days and times.").classes("text-xs opacity-60 -mt-2")
-                    f_days = ui.select(DAYS, multiple=True, value=list(cfg["school_days"]), label="School days") \
-                        .props("use-chips outlined dense").classes("w-full")
-                    with ui.row().classes("w-full gap-3 no-wrap"):
-                        f_start = time_input("Starts", cfg["school_start"])
-                        f_end = time_input("Ends", cfg["school_end"])
+            # Every setting on this form: its config key -> (field, how its value is saved)
+            F: dict[str, tuple[ui.element, object]] = {}
 
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+            def field(key: str, element, convert=lambda v: v):
+                F[key] = element, convert
+                return element
+
+            def num(key: str, label: str, lo: int, hi: int, step: int = 1):
+                return field(key, ui.number(label, value=cfg[key], min=lo, max=hi, step=step, format="%d")
+                             .props("outlined dense").classes("flex-1"),
+                             lambda v, d=core.DEFAULT_CONFIG[key]: d if v in (None, "") else int(v))
+
+            def switch(key: str, label: str):
+                return field(key, ui.switch(label, value=cfg[key]), bool)
+
+            def note(text: str) -> None:
+                ui.label(text).classes("text-xs opacity-60 -mt-2")
+
+            with ui.grid(columns=2).classes("w-full gap-4"):
+                with card():
+                    ui.label("School hours").classes("text-lg font-bold")
+                    note("The browser is open on these days and times.")
+                    field("school_days", ui.select(DAYS, multiple=True, value=list(cfg["school_days"]),
+                                                   label="School days").props("use-chips outlined dense").classes("w-full"),
+                          lambda v: sorted(int(d) for d in v or []))
+                    with ui.row().classes("w-full gap-3 no-wrap"):
+                        field("school_start", time_input("Starts", cfg["school_start"]), lambda v: v or "")
+                        field("school_end", time_input("Ends", cfg["school_end"]), lambda v: v or "")
+
+                with card():
                     ui.label("Joining").classes("text-lg font-bold")
                     with ui.row().classes("w-full gap-3 no-wrap"):
-                        f_early = ui.number("Join minutes before start", value=cfg["join_early_minutes"],
-                                            min=0, max=15, step=1, format="%d").props("outlined dense").classes("flex-1")
-                        f_switch = ui.number("Switch from previous class (min)", value=cfg["switch_early_minutes"],
-                                             min=0, max=10, step=1, format="%d").props("outlined dense").classes("flex-1")
-                    f_close = ui.switch("Close the previous class when joining the next", value=cfg["close_previous_class"])
+                        num("join_early_minutes", "Join minutes before start", 0, 15)
+                        num("switch_early_minutes", "Switch from previous class (min)", 0, 10)
+                    switch("close_previous_class", "Close the previous class when joining the next")
                     with ui.row().classes("gap-6"):
-                        f_cam = ui.switch("Join with camera off", value=cfg["camera_off"])
-                        f_mic = ui.switch("Join with microphone off", value=cfg["mic_off"])
-                    f_skip = ui.input_chips("Never auto-join (e.g. Recess)", value=list(cfg["skip_classes"]),
-                                            new_value_mode="add-unique").props("outlined dense").classes("w-full")
+                        switch("camera_off", "Join with camera off")
+                        switch("mic_off", "Join with microphone off")
+                    field("skip_classes", ui.input_chips("Never auto-join (e.g. Recess)", value=list(cfg["skip_classes"]),
+                                                         new_value_mode="add-unique")
+                          .props("outlined dense").classes("w-full"), lambda v: list(v or []))
 
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+                with card():
                     ui.label("Alerts").classes("text-lg font-bold")
-                    ui.label("Shown by the 🎓 icon in the notification area (next to the clock).") \
-                        .classes("text-xs opacity-60 -mt-2")
-                    f_tray = ui.switch("Show the tray icon", value=cfg["tray_icon"])
-                    f_notify = ui.switch("Windows notifications (in class, couldn't join, stopped...)",
-                                         value=cfg["notifications"]).bind_enabled_from(f_tray, "value")
-                    f_alarm = ui.switch("Late-join alarm when the child isn't in class",
-                                        value=cfg["late_alarm"]).bind_enabled_from(f_tray, "value")
+                    note("Shown by the 🎓 icon in the notification area (next to the clock).")
+                    f_tray = switch("tray_icon", "Show the tray icon")
+                    switch("notifications", "Windows notifications (in class, couldn't join, stopped...)") \
+                        .bind_enabled_from(f_tray, "value")
+                    f_alarm = switch("late_alarm", "Late-join alarm when the child isn't in class") \
+                        .bind_enabled_from(f_tray, "value")
                     with ui.row().classes("w-full gap-3 items-center no-wrap"):
-                        f_alarm_min = ui.number("Alarm after (min past the start)", value=cfg["late_alarm_minutes"],
-                                                min=1, max=30, step=1, format="%d") \
-                            .props("outlined dense").classes("flex-1").bind_enabled_from(f_alarm, "value")
-                        f_alarm_sound = ui.switch("With sound", value=cfg["late_alarm_sound"]) \
+                        num("late_alarm_minutes", "Alarm after (min past the start)", 1, 30) \
                             .bind_enabled_from(f_alarm, "value")
+                        switch("late_alarm_sound", "With sound").bind_enabled_from(f_alarm, "value")
                         ui.button(icon="volume_up", on_click=lambda: run.io_bound(play_test_sound)) \
                             .props("flat round dense").tooltip("Play the alarm sound")
 
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+                with card():
                     ui.label("Schedule & checks").classes("text-lg font-bold")
                     with ui.row().classes("w-full gap-3 no-wrap"):
-                        f_refresh = ui.number("Re-read schedule every (min)", value=cfg["schedule_refresh_minutes"],
-                                              min=5, max=240, step=5, format="%d").props("outlined dense").classes("flex-1")
-                        f_len = ui.number("Class length if unknown (min)", value=cfg["default_class_minutes"],
-                                          min=10, max=180, step=5, format="%d").props("outlined dense").classes("flex-1")
+                        num("schedule_refresh_minutes", "Re-read schedule every (min)", 5, 240, 5)
+                        num("default_class_minutes", "Class length if unknown (min)", 10, 180, 5)
                     with ui.row().classes("w-full gap-3 no-wrap"):
-                        f_stuck = ui.number("Rejoin if still waiting after (min)", value=cfg["waiting_reload_minutes"],
-                                            min=3, max=60, step=1, format="%d").props("outlined dense").classes("flex-1")
-                        f_poll = ui.number("Fallback check interval (s)", value=cfg["poll_seconds"], min=15, max=600,
-                                           step=15, format="%d").props("outlined dense").classes("flex-1")
+                        num("waiting_reload_minutes", "Rejoin if still waiting after (min)", 3, 60)
+                        num("poll_seconds", "Fallback check interval (s)", 15, 600, 15)
 
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+                with card():
                     ui.label("Browser & PC").classes("text-lg font-bold")
-                    f_mode = ui.select({"controlled": "Its own browser window (recommended)",
-                                        "normal": "My normal Chrome (for school-managed PCs)"},
-                                       value=cfg.get("browser_mode", "controlled"),
-                                       label="How classes are opened").props("outlined dense").classes("w-full")
-                    ui.label("'My normal Chrome' opens classes in your regular Chrome (logged in to K12) and presses "
-                             "the buttons through Windows' accessibility interface - for computers that close "
-                             "automated browsers. Restart the auto-joiner after changing this.") \
-                        .classes("text-xs opacity-60 -mt-2")
-                    f_channel = ui.select({"chrome": "Google Chrome", "msedge": "Microsoft Edge",
-                                           "": "Built-in Chromium"}, value=cfg["chrome_channel"],
-                                          label="Browser").props("outlined dense").classes("w-full") \
-                        .bind_visibility_from(f_mode, "value", lambda v: v != "normal")
-                    ui.label("If the chosen browser isn't installed, the other one is used.").classes("text-xs opacity-60 -mt-2")
-                    f_awake = ui.switch("Keep the PC awake during school hours", value=cfg["keep_pc_awake"])
-                    f_mute = ui.switch("Silence the dashboard's bell sound", value=cfg["mute_home_page"])
+                    f_mode = field("browser_mode", ui.select(
+                        {"controlled": "Its own browser window (recommended)",
+                         "normal": "My normal Chrome (for school-managed PCs)"},
+                        value=cfg.get("browser_mode", "controlled"), label="How classes are opened")
+                        .props("outlined dense").classes("w-full"), lambda v: v or "controlled")
+                    note("'My normal Chrome' opens classes in your regular Chrome (logged in to K12) and presses "
+                         "the buttons through Windows' accessibility interface - for computers that close "
+                         "automated browsers. Restart the auto-joiner after changing this.")
+                    field("chrome_channel", ui.select({"chrome": "Google Chrome", "msedge": "Microsoft Edge",
+                                                       "": "Built-in Chromium"}, value=cfg["chrome_channel"],
+                                                      label="Browser").props("outlined dense").classes("w-full")
+                          .bind_visibility_from(f_mode, "value", lambda v: v != "normal"), lambda v: v or "")
+                    note("If the chosen browser isn't installed, the other one is used.")
+                    switch("keep_pc_awake", "Keep the PC awake during school hours")
+                    switch("mute_home_page", "Silence the dashboard's bell sound")
 
             with ui.row().classes("w-full justify-end mt-4"):
                 ui.button("Save settings", icon="save", on_click=lambda: save_settings()).props("unelevated")
@@ -594,7 +603,7 @@ def index() -> None:
                 # Both cards have the same rhythm - title, a 40px line and a text line (in either order), the
                 # buttons, then the grey note - so their buttons and notes line up side by side.
                 btn_w = "height: 40px; width: 10rem"  # the account buttons: as tall as the fields, equally wide
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+                with card():
                     ui.label("K12 account").classes("text-lg font-bold")
                     with ui.row().classes("w-full gap-2 items-center no-wrap"):
                         f_user = ui.input("Username", value=cfg["username"]).props("outlined dense").classes("flex-1")
@@ -608,7 +617,7 @@ def index() -> None:
                             .style(btn_w)
                     ui.label("Stored in Windows Credential Manager, never in a file.").classes("text-xs opacity-60")
 
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+                with card():
                     ui.label("Start with Windows").classes("text-lg font-bold")
                     task_label = ui.label("").classes("text-sm")
                     task_other = ui.label("").classes("text-sm text-warning break-all")  # long paths wrap
@@ -623,7 +632,7 @@ def index() -> None:
                     ui.label("Starts the auto-joiner (hidden) and the tray icon every time you log on.") \
                         .classes("text-xs opacity-60")
 
-                with ui.card().props("flat bordered").classes("p-5 gap-3"):
+                with card():
                     ui.label("Shortcuts").classes("text-lg font-bold")
                     sc_label = ui.label("").classes("text-sm")
                     sc_switch = {}
@@ -648,7 +657,7 @@ def index() -> None:
                      "Saves the dashboard (HTML + screenshot) to the dumps folder.",
                      lambda: tool_run(["--dump", "--ignore-hours"], "Troubleshooting dump", open_after=True)),
                 ):
-                    with ui.card().props("flat bordered").classes("p-5 gap-2"):
+                    with card("p-5 gap-2"):
                         ui.icon(icon, size="28px").classes("text-primary")
                         ui.label(title).classes("text-base font-bold")
                         ui.label(text).classes("text-sm opacity-70 flex-grow")
@@ -802,35 +811,17 @@ def index() -> None:
         await tool_run(["--schedule"], "Read today's schedule")
 
     def save_settings() -> None:
-        times = (f_start.value or "", f_end.value or "")
-        if not all(re.fullmatch(r"\d{2}:\d{2}", t) for t in times):
+        form = {key: convert(element.value) for key, (element, convert) in F.items()}
+        if not all(re.fullmatch(r"\d{2}:\d{2}", form[t]) for t in ("school_start", "school_end")):
             ui.notify("Please enter school times as HH:MM", type="warning")
             return
-        new = dict(core.load_config())
-        tray_was = new.get("tray_icon", True)
-        mode_was = new.get("browser_mode", "controlled")
-        new.update({
-            "username": (f_user.value or "").strip() or new["username"],
-            "school_days": sorted(int(d) for d in (f_days.value or [])),
-            "school_start": times[0], "school_end": times[1],
-            "join_early_minutes": int(f_early.value or 0), "switch_early_minutes": int(f_switch.value or 0),
-            "close_previous_class": bool(f_close.value), "skip_classes": list(f_skip.value or []),
-            "schedule_refresh_minutes": int(f_refresh.value or 60), "default_class_minutes": int(f_len.value or 30),
-            "poll_seconds": int(f_poll.value or 60), "chrome_channel": f_channel.value or "",
-            "waiting_reload_minutes": int(f_stuck.value or 10),
-            "camera_off": bool(f_cam.value), "mic_off": bool(f_mic.value),
-            "keep_pc_awake": bool(f_awake.value), "mute_home_page": bool(f_mute.value),
-            "tray_icon": bool(f_tray.value), "notifications": bool(f_notify.value),
-            "late_alarm": bool(f_alarm.value), "late_alarm_minutes": int(f_alarm_min.value or 2),
-            "late_alarm_sound": bool(f_alarm_sound.value), "browser_mode": f_mode.value or "controlled",
-        })
-        core.CONFIG_PATH.write_text(json.dumps(new, indent=2), encoding="utf-8")
+        old = core.load_config()
+        new = {**old, **form, "username": (f_user.value or "").strip() or old["username"]}
+        core.write_json(core.CONFIG_PATH, new)
         S["cfg"] = new
-        if new["tray_icon"] and not tray_was:
-            start_tray()
-        elif tray_was and not new["tray_icon"]:
-            stop_tray()
-        if new["browser_mode"] != mode_was:
+        if new["tray_icon"] != old.get("tray_icon", True):
+            (start_tray if new["tray_icon"] else stop_tray)()
+        if new["browser_mode"] != old.get("browser_mode", "controlled"):
             ui.notify("Saved. Restart the auto-joiner (↻ on the Dashboard) to switch how classes are opened.",
                       type="warning", multi_line=True)
         else:
@@ -841,10 +832,8 @@ def index() -> None:
         if not user or not f_pw.value:
             ui.notify("Enter the username and a password", type="warning")
             return
-        keyring.set_password(core.KEYRING_SERVICE, user, f_pw.value)
+        S["cfg"] = be.save_login(user, f_pw.value)
         f_pw.set_value("")
-        if user != S["cfg"]["username"]:
-            save_settings()
         ui.notify(f"Password saved for {user}", type="positive")
         refresh_account()
 
@@ -952,24 +941,14 @@ def index() -> None:
             lines = [ln for ln in lines if ln.startswith(dt.date.today().isoformat())]
         for ln in lines[-1500:]:
             log_view.push(ln, classes=line_class(ln))
-        S["log_pos"] = core.LOG_PATH.stat().st_size if core.LOG_PATH.exists() else 0
+        log_tail.pos = log_tail.size()
 
     def tail_log() -> None:
-        if not core.LOG_PATH.exists():
-            return
-        size = core.LOG_PATH.stat().st_size
-        if size < S["log_pos"]:
+        new = log_tail.read()
+        if new is None:  # cleared: show it again
             reload_log()
-            return
-        if size == S["log_pos"]:
-            return
-        with core.LOG_PATH.open("rb") as f:
-            f.seek(S["log_pos"])
-            chunk = f.read().decode("utf-8", "replace")
-        S["log_pos"] = size
-        for ln in chunk.splitlines():
-            if ln.strip():
-                log_view.push(ln, classes=line_class(ln))
+        for ln in new or []:
+            log_view.push(ln, classes=line_class(ln))
 
     async def refresh() -> None:
         now = dt.datetime.now()
@@ -1005,19 +984,14 @@ def index() -> None:
         table.update()
         sch_sub.set_text(f"Read at {fetched} from Today's Focus" if fetched else "Not read yet today")
         sch_date.set_text(f"({now:%A, %B} {now.day}, {now.year})")
-        counted = [r for r in rows if not r["status"].startswith(("Skipped", "Left"))]
-        joined = sum(r["color"] in ("positive", "info") for r in counted)
-        failed = sum(r["color"] == "negative" for r in counted)
-        left = sum(r["color"] in ("primary", "warning") for r in counted)
-        stats["joined"].set_text(str(joined))
-        stats["left"].set_text(str(left))
-        stats["failed"].set_text(str(failed))
-        td_progress.set_value((joined + failed + sum(r["status"] == "Ended" for r in counted)) / len(counted)
-                              if counted else 0)
+        day = be.day_stats(rows)
+        for key in stats:
+            stats[key].set_text(str(day[key]))
+        td_progress.set_value((day["joined"] + day["missed"] + day["ended"]) / day["counted"] if day["counted"] else 0)
 
         # next / current class
         current = next((r for r in rows if r["status"] in be.IN_CLASS), None)
-        nxt = next((r for r in counted if r["color"] in ("primary", "warning")), None)
+        nxt = next((r for r in rows if r["color"] in ("primary", "warning")), None)
         show_current = bool(current) and (not nxt or nxt["_start"] - now > dt.timedelta(minutes=cfg["join_early_minutes"]))
         nx_prog_box.set_visibility(show_current)
         if show_current:
@@ -1027,8 +1001,7 @@ def index() -> None:
             nx_time.set_text(f"{current['course']} - {current['time']} ({current['length']})")
             nx_count.set_text("In Engageli's queue - enters when the room opens" if waiting
                               else f"Ends in {be.until(current['_end'] - now)}")
-            total = (current["_end"] - current["_start"]).total_seconds()
-            done = min(max((now - current["_start"]).total_seconds() / total, 0), 1) if total > 0 else 0
+            done = be.progress(current, now)
             nx_prog.set_value(done)
             nx_prog.props(f"color={'info' if waiting else 'positive'}")
             nx_prog_start.set_text(be.t12(current["_start"]))
@@ -1100,12 +1073,7 @@ def index() -> None:
         if not user or not pw:
             ui.notify("Enter both the username and the password", type="warning")
             return
-        keyring.set_password(core.KEYRING_SERVICE, user, pw)
-        cfg = core.load_config()
-        if cfg.get("username") != user:
-            cfg["username"] = user
-            core.CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        S["cfg"] = cfg
+        S["cfg"] = be.save_login(user, pw)
         f_user.set_value(user)
         c_pw.set_value("")
         cred_dlg.close()
@@ -1130,6 +1098,11 @@ def readme_text() -> str:
         return (base / "README.md").read_text(encoding="utf-8")
     except OSError:
         return "The help file (README.md) wasn't found next to the program."
+
+
+def card(classes: str = "p-5 gap-3"):
+    """The app's card: flat, with a thin border."""
+    return ui.card().props("flat bordered").classes(classes)
 
 
 def time_input(label: str, value: str):
@@ -1171,8 +1144,7 @@ def show_existing_app() -> None:
     # hand that right to the running app, which does the actual showing.
     ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
     try:
-        port = json.loads(APP_INFO.read_text(encoding="utf-8"))["port"]
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/k12/show", timeout=5).read()
+        urllib.request.urlopen(f"http://127.0.0.1:{core.read_json(APP_INFO)['port']}/k12/show", timeout=5).read()
         return
     except Exception:
         pass
@@ -1197,7 +1169,6 @@ if __name__ in {"__main__", "__mp_main__"}:
             if not a.hidden:
                 show_existing_app()
             sys.exit(0)
-        core.prepare_data_dir()  # first run: moves old data into %LOCALAPPDATA%\K12AutoJoin
         be.register_app_identity()
         app_cfg = core.load_config()
         if a.hidden and not app_cfg.get("tray_icon", True):
@@ -1205,7 +1176,7 @@ if __name__ in {"__main__", "__mp_main__"}:
         APP_STATE["native"] = True
         if _launcher_pid():
             _die_with(_launcher_pid(), stop_tray)  # its launcher was ended: end the app too
-        APP_INFO.write_text(json.dumps({"port": a.port, "pid": os.getpid()}), encoding="utf-8")
+        core.write_json(APP_INFO, {"port": a.port, "pid": os.getpid()})
         app.native.window_args["maximized"] = True
         if a.hidden and core.credentials_saved(app_cfg):  # no K12 login yet: show the window, which asks for it
             app.native.window_args["hidden"] = True
